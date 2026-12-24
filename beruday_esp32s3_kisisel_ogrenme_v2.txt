@@ -1,0 +1,622 @@
+// Beruday DEMO – ESP32-S3 sürümü (Arduino IDE)
+// Telefon uygulamasının mantığının birebir karşılığı. Arayüz: USB üzerinden Seri Monitör.
+// Ekstra donanım gerekmez: durum rengi kartın dahili RGB LED'inde görünür.
+// Nabız ve hareket simüle edilir (komutla). SMS ve sağlık kuruluşu bildirimi SİMÜLASYONDUR.
+// Prototiptir, tıbbi cihaz değildir; tanı koymaz. Nabız/hareket komutla simüle edilir.
+// Gerçek SMS, ambulans/sağlık kuruluşu entegrasyonu ve sesli soru yoktur.
+// Alarm eşikleri örnektir; klinik kullanım için sağlık uzmanı ve doğrulama gerekir.
+// 5 günlük kişisel baz çizgisi öğrenme demosu eklendi. Nabız/hareket hâlâ komutla simüle edilir.
+//
+// ARDUINO IDE AYARLARI:
+//   Board: "ESP32S3 Dev Module"
+//   USB CDC On Boot: "Enabled"  (kartın "USB" yazan portunu kullanıyorsanız)
+//   Seri Monitör: 115200 baud, satır sonu: "Newline"
+//   Dosya adı ve klasör adı aynı olmalı: beruday_esp32s3/beruday_esp32s3.ino
+
+#include <Arduino.h>
+#include <Preferences.h>
+
+#define APP_NAME "Beruday"
+
+// Dahili RGB LED pini. Çoğu ESP32-S3-DevKitC-1 kartında GPIO 48 (bazı sürümlerde 38).
+#ifndef RGB_BUILTIN
+#define RGB_BUILTIN 48
+#endif
+
+// ======================= SORU BANKASI (100 soru) =======================
+// cat: 0 Oryantasyon, 1 Bellek, 2 Dikkat, 3 Dil, 4 Günlük yaşam, 5 Duygu durum, 6 Uyku ve beden, 7 Sosyal
+// type: 0 doğru/tereddüt/yapamadı, 1 hiç/bazen/sık, 2 evet/kısmen/hayır, 3 iyi/orta/kötü
+struct Q { uint8_t cat; uint8_t type; const char* text; };
+
+const char* CATS[8] = {"Oryantasyon", "Bellek", "Dikkat", "Dil", "Günlük yaşam", "Duygu durum", "Uyku ve beden", "Sosyal"};
+const char* OPTS[4][3] = {
+  {"Doğru / sorunsuz", "Tereddüt etti", "Yapamadı / bilemedi"},
+  {"Hiç", "Bazen", "Sık"},
+  {"Evet", "Kısmen", "Hayır"},
+  {"İyi", "Orta", "Kötü"}};
+
+const Q BANK[100] = {
+  // Oryantasyon 1-15
+  {0, 0, "Bugün ayın kaçı?"},
+  {0, 0, "Bugün haftanın hangi günü?"},
+  {0, 0, "Şu an hangi aydayız?"},
+  {0, 0, "Şu an hangi mevsimdeyiz?"},
+  {0, 0, "Hangi yıldayız?"},
+  {0, 0, "Şu an günün hangi vakti: sabah, öğle, akşam?"},
+  {0, 0, "Şu an hangi şehirdesiniz?"},
+  {0, 0, "Burası neresi? (ev, hastane, huzurevi vb.)"},
+  {0, 0, "Evinizin bulunduğu mahalleyi veya adresi söyleyebilir misiniz?"},
+  {0, 0, "Saate bakmadan şu anki saati yaklaşık söyleyebilir misiniz?"},
+  {0, 0, "Evinizdeki odaları sayabilir misiniz?"},
+  {0, 0, "Bulunduğunuz odadan mutfağa nasıl gidileceğini tarif edebilir misiniz?"},
+  {0, 0, "Bu hafta özel bir gününüz (randevu, ziyaret, doğum günü) var mı, biliyor musunuz?"},
+  {0, 0, "Yaklaşan bir bayramı veya özel günü söyleyebilir misiniz?"},
+  {0, 0, "Doğum gününüz hangi ayda?"},
+  // Bellek 16-35
+  {1, 0, "Yakınınızın (eşiniz, çocuğunuz) adı nedir?"},
+  {1, 0, "Torununuzun veya yakınınızın yaşını biliyor musunuz?"},
+  {1, 0, "Dün öğle yemeğinde ne yediniz?"},
+  {1, 0, "Bu sabah kahvaltıda ne yediniz?"},
+  {1, 0, "Dün kimi gördünüz veya kimle konuştunuz?"},
+  {1, 2, "Bu sabah ilaçlarınızı aldığınızı hatırlıyor musunuz?"},
+  {1, 0, "En son telefonla konuştuğunuz kişi kimdi?"},
+  {1, 0, "Bu hafta gideceğiniz bir yer veya randevu var mı, hatırlıyor musunuz?"},
+  {1, 0, "En sevdiğiniz yemeğin adını söyleyebilir misiniz?"},
+  {1, 0, "Gençliğinizde yaşadığınız şehri veya mahalleyi söyleyebilir misiniz?"},
+  {1, 0, "Üç kelime söyleyeceğim: elma, masa, kalem. Hemen tekrar eder misiniz?"},
+  {1, 0, "Üç kelime söyleyeceğim: kitap, bahçe, çay. Hemen tekrar eder misiniz?"},
+  {1, 0, "Üç kelime söyleyeceğim: araba, pencere, mavi. Hemen tekrar eder misiniz?"},
+  {1, 0, "Anahtarlarınızı genelde nereye koyduğunuzu söyleyebilir misiniz?"},
+  {1, 1, "Bu hafta gözlüğünüzü veya telefonunuzu sık sık aradınız mı?"},
+  {1, 1, "Bu hafta aynı soruyu tekrar tekrar sorduğunuz oldu mu?"},
+  {1, 1, "Yakın zamanda konuştuğunuz bir konuyu unuttuğunuz oldu mu?"},
+  {1, 1, "Bu hafta bir randevuyu veya sözünüzü unuttuğunuz oldu mu?"},
+  {1, 0, "Komşunuzun veya yakın bir arkadaşınızın adını söyleyebilir misiniz?"},
+  {1, 0, "Çocukluğunuzdan bir anıyı anlatabilir misiniz?"},
+  // Dikkat 36-45
+  {2, 0, "100'den 10'ar geriye sayın (90, 80, 70...)."},
+  {2, 0, "20'den 1'e kadar geriye sayın."},
+  {2, 0, "Haftanın günlerini sondan başa söyleyin."},
+  {2, 0, "Yılın aylarını sırayla sayın."},
+  {2, 0, "\"DÜNYA\" kelimesini sondan başa heceleyin."},
+  {2, 0, "5'er 5'er sayın (5, 10, 15, 20...)."},
+  {2, 0, "Şu sayıları tekrar edin: 5-2-9."},
+  {2, 0, "Şu sayıları tekrar edin: 7-1-4-8."},
+  {2, 2, "Televizyon izlerken veya sohbette konuyu takip edebiliyor mu?"},
+  {2, 1, "Başladığı bir işi bitirmeden bırakıyor mu?"},
+  // Dil 46-55
+  {3, 0, "Elinizdeki bir nesneyi (kalem, saat) gösterip adını söyleyin."},
+  {3, 0, "Mutfakta bulunan beş şeyi sayın."},
+  {3, 0, "Bir dakikada en az 8 hayvan adı sayabilir misiniz?"},
+  {3, 0, "En az 5 meyve adı sayın."},
+  {3, 0, "Şu cümleyi tekrar edin: \"Bugün hava çok güzel.\""},
+  {3, 0, "Kendi cümlenizle bugün ne yaptığınızı anlatın."},
+  {3, 1, "Bu hafta kelime bulmakta zorlandığınız oldu mu?"},
+  {3, 1, "Konuşurken ne söyleyeceğinizi unuttuğunuz oldu mu?"},
+  {3, 0, "Size söyleneni anlayıp doğru yanıt verebildi mi?"},
+  {3, 0, "Şu yönergeyi uygulayın: \"Elinizi kaldırın, sonra indirin.\""},
+  // Günlük yaşam 56-70
+  {4, 2, "Çay veya yemeği kendi başınıza hazırlayabiliyor musunuz?"},
+  {4, 2, "İlaçlarınızı doğru saatte kendiniz alabiliyor musunuz?"},
+  {4, 2, "Giyinme ve kişisel bakımınızı kendiniz yapabiliyor musunuz?"},
+  {4, 2, "Alışverişte para üstünü kontrol edebiliyor musunuz?"},
+  {4, 2, "Telefonla birini arayabiliyor musunuz?"},
+  {4, 2, "Tanıdık yerlerde yolunuzu bulabiliyor musunuz?"},
+  {4, 1, "Ocağı veya ütüyü kapatmayı unuttuğunuz oldu mu?"},
+  {4, 1, "Kapıyı kilitlemeyi unuttuğunuz oldu mu?"},
+  {4, 1, "Bu hafta bir faturayı veya ödemeyi geciktirdiniz mi?"},
+  {4, 1, "Dışarıda yolunuzu şaşırdığınız oldu mu?"},
+  {4, 2, "Bugün yeterince su içtiniz mi?"},
+  {4, 2, "Bugün düzenli yemek yediniz mi?"},
+  {4, 2, "Bugün biraz yürüdünüz veya hareket ettiniz mi?"},
+  {4, 1, "Bu hafta düştünüz veya düşecek gibi oldunuz mu?"},
+  {4, 2, "Evde kendinizi güvende hissediyor musunuz?"},
+  // Duygu durum 71-85
+  {5, 3, "Bugün kendinizi genel olarak nasıl hissediyorsunuz?"},
+  {5, 1, "Bu hafta kendinizi üzgün veya çökkün hissettiniz mi?"},
+  {5, 1, "Eskiden zevk aldığınız şeylere ilginiz azaldı mı?"},
+  {5, 1, "Bu hafta huzursuz veya endişeli hissettiniz mi?"},
+  {5, 1, "Bu hafta sinirli veya çabuk öfkelendiğiniz oldu mu?"},
+  {5, 1, "Bu hafta kendinizi yalnız hissettiniz mi?"},
+  {5, 1, "Bu hafta kendinizi çaresiz hissettiniz mi?"},
+  {5, 1, "Bu hafta kendinizi yakınlarınıza yük gibi hissettiniz mi?"},
+  {5, 2, "Bu hafta kendinize güveniniz yerinde miydi?"},
+  {5, 2, "Bugün sizi gülümseten bir şey oldu mu?"},
+  {5, 2, "Geleceğe umutla bakıyor musunuz?"},
+  {5, 2, "Bu hafta hayattan keyif aldınız mı?"},
+  {5, 2, "Bu hafta bir şeyler yapmak için enerjiniz var mıydı?"},
+  {5, 2, "Bu hafta kendinizi sakin ve rahat hissettiniz mi?"},
+  {5, 2, "Bu hafta derdinizi yakınlarınıza anlatabildiniz mi?"},
+  // Uyku ve beden 86-95
+  {6, 2, "Dün gece rahat uyuyabildiniz mi?"},
+  {6, 1, "Gece sık sık uyandınız mı?"},
+  {6, 1, "Gündüz aşırı uykulu hissettiniz mi?"},
+  {6, 3, "Bugün iştahınız nasıldı?"},
+  {6, 1, "Bugün bir ağrınız var mı?"},
+  {6, 1, "Bugün nefes darlığı veya çarpıntı hissettiniz mi?"},
+  {6, 1, "Bugün baş dönmesi yaşadınız mı?"},
+  {6, 1, "Bugün kendinizi yorgun hissettiniz mi?"},
+  {6, 2, "Bu hafta ilaçlarınızı düzenli aldınız mı?"},
+  {6, 1, "İdrar veya tuvalet konusunda bir sorun yaşadınız mı?"},
+  // Sosyal 96-100
+  {7, 2, "Bu hafta biriyle yüz yüze görüştünüz mü?"},
+  {7, 2, "Bu hafta telefonla konuştuğunuz biri oldu mu?"},
+  {7, 2, "Bu hafta sohbet, yürüyüş, el işi gibi bir etkinliğe katıldınız mı?"},
+  {7, 2, "Bu hafta bir hobiyle uğraştınız mı?"},
+  {7, 3, "Yakınlarınızla görüşmekten memnun musunuz?"},
+};
+
+// Ay başı ve ay sonunda tekrar sorulan 20 "çapa" soru
+const uint8_t ANCHORS[20] = {1, 2, 4, 7, 16, 18, 26, 31, 36, 41, 48, 52, 56, 57, 62, 69, 71, 72, 76, 82};
+// Puanı 0 gelirse yakına "dikkat" bildirimi önerilen sorular
+const uint8_t ATTENTION[4] = {69, 77, 78, 81};
+
+bool isAnchor(uint8_t id) { for (int i = 0; i < 20; i++) if (ANCHORS[i] == id) return true; return false; }
+bool isAttention(uint8_t id) { for (int i = 0; i < 4; i++) if (ATTENTION[i] == id) return true; return false; }
+
+// ======================= AYLIK PLAN =======================
+// Gün 1-5: 20 çapa, Gün 6-25: kalan 80 soru (1'er kez), Gün 26-30: aynı 20 çapa tekrar. Günde 4 soru.
+uint8_t plan[120];
+uint32_t rngState = 1;
+uint32_t rnd() { rngState = rngState * 1664525UL + 1013904223UL; return rngState >> 8; }
+void shuffleArr(uint8_t* a, int n) {
+  for (int i = n - 1; i > 0; i--) { int j = rnd() % (i + 1); uint8_t t = a[i]; a[i] = a[j]; a[j] = t; }
+}
+void buildPlan(uint32_t seed) {
+  rngState = seed;
+  uint8_t first[20], last[20], others[80];
+  memcpy(first, ANCHORS, 20);
+  shuffleArr(first, 20);
+  int k = 0;
+  for (uint8_t id = 1; id <= 100; id++) if (!isAnchor(id)) others[k++] = id;
+  shuffleArr(others, 80);
+  memcpy(last, ANCHORS, 20);
+  shuffleArr(last, 20);
+  memcpy(plan, first, 20);
+  memcpy(plan + 20, others, 80);
+  memcpy(plan + 100, last, 20);
+}
+
+// ======================= DURUM =======================
+Preferences prefs;
+int age = 75;
+bool female = false;
+String userName = "Ahmet Bey";
+String phone = "";
+
+float hr = 70;
+bool moving = false;  // ESP32'de hareket sensörü yok: komutla (pasif / hareketli)
+
+int stage = 0;  // 0 normal, 1 soruluyor, 2 yakına gitti, 3 sağlık kuruluşuna gitti
+bool anomaly = false;
+int anomSec = 0;
+unsigned long ignoreUntil = 0;
+enum Mode { MONITOR, ASKING, QUIZ };
+Mode mode = MONITOR;
+unsigned long askDeadline = 0, escDeadline = 0, lastTick = 0, lastPrint = 0;
+bool escActive = false;
+
+int absDay = 0;        // başlangıçtan bu yana geçen gün (komutla ilerler)
+int answeredDay = -1;  // son cevaplanan gün
+uint8_t sc[120];       // slot puanları (255 = cevaplanmadı)
+int qSlot = 0;
+uint8_t tmpScore[4];
+
+float hist[10];
+int histN = 0;
+
+struct Limits { float restHigh, restLow, activeHigh; };
+// DİKKAT: Referans değerlerdir; gerçek eşikleri hekim danışmanla netleştirin.
+Limits limitsFor(int a, bool f) {
+  float maxHr = f ? 206.0f - 0.88f * a : 220.0f - a;
+  return {100, 50, 0.85f * maxHr};
+}
+
+// ======================= 5 GÜNLÜK KİŞİSEL BAZ ÇİZGİSİ =======================
+// Kalibrasyon süresince pasif ve hareketli nabız ortalamaları ayrı tutulur.
+// Her "kalgun" komutu bir öğrenme gününü tamamlar (demo için gün elle ilerletilir).
+bool learning = false;
+uint8_t learnDays = 0;
+float restSum = 0, activeSum = 0;
+uint32_t restCount = 0, activeCount = 0;
+float dayRestSum = 0, dayActiveSum = 0;
+uint32_t dayRestCount = 0, dayActiveCount = 0;
+bool personalReady = false;
+float personalRestAvg = 0, personalActiveAvg = 0;
+
+void saveBaseline() {
+  prefs.putBool("learn", learning);
+  prefs.putUChar("ldays", learnDays);
+  prefs.putFloat("rsum", restSum); prefs.putFloat("asum", activeSum);
+  prefs.putUInt("rcnt", restCount); prefs.putUInt("acnt", activeCount);
+  prefs.putBool("pready", personalReady);
+  prefs.putFloat("pravg", personalRestAvg); prefs.putFloat("paavg", personalActiveAvg);
+}
+void loadBaseline() {
+  learning = prefs.getBool("learn", false);
+  learnDays = prefs.getUChar("ldays", 0);
+  restSum = prefs.getFloat("rsum", 0); activeSum = prefs.getFloat("asum", 0);
+  restCount = prefs.getUInt("rcnt", 0); activeCount = prefs.getUInt("acnt", 0);
+  personalReady = prefs.getBool("pready", false);
+  personalRestAvg = prefs.getFloat("pravg", 0); personalActiveAvg = prefs.getFloat("paavg", 0);
+}
+void resetBaseline() {
+  learning = true; learnDays = 0; restSum = activeSum = 0;
+  restCount = activeCount = 0; dayRestSum = dayActiveSum = 0;
+  dayRestCount = dayActiveCount = 0; personalReady = false;
+  personalRestAvg = personalActiveAvg = 0;
+  saveBaseline();
+  Serial.println("5 günlük öğrenme başladı. Her gün kişinin pasif/hareketli durumunu ve simüle nabzını girin; gün sonunda 'kalgun' yazın.");
+}
+void finishLearningDay() {
+  if (!learning) { Serial.println("Öğrenme açık değil. Önce 'kalibrasyon' yazın."); return; }
+  if (dayRestCount) { restSum += dayRestSum; restCount += dayRestCount; }
+  if (dayActiveCount) { activeSum += dayActiveSum; activeCount += dayActiveCount; }
+  learnDays++;
+  dayRestSum = dayActiveSum = 0; dayRestCount = dayActiveCount = 0;
+  Serial.printf("Öğrenme günü %u/5 kaydedildi. Pasif örnek: %lu, hareketli örnek: %lu\n", learnDays, (unsigned long)restCount, (unsigned long)activeCount);
+  if (learnDays >= 5) {
+    learning = false;
+    if (restCount >= 10 && activeCount >= 10) {
+      personalRestAvg = restSum / restCount;
+      personalActiveAvg = activeSum / activeCount;
+      personalReady = true;
+      Serial.printf("Kişisel profil hazır: pasif ortalama %.1f, hareketli ortalama %.1f bpm\n", personalRestAvg, personalActiveAvg);
+      Serial.println("Bu profil tanı değildir; kişisel sapma + sabit limit + 130 bpm demo koruması birlikte çalışır.");
+    } else {
+      personalReady = false;
+      Serial.println("Yeterli pasif ve hareketli örnek yok. Kalibrasyonu yeniden başlatıp her iki durumda da ölçüm alın.");
+    }
+  }
+  saveBaseline();
+}
+
+Limits currentLimits(int a, bool f) {
+  Limits fixed = limitsFor(a, f);
+  if (!personalReady) return fixed;
+  // Kişisel limitler sadece daha erken uyarı sağlayabilir; sabit sınırları gevşetmez.
+  float low = max(45.0f, personalRestAvg - 20.0f);
+  float restHigh = min(fixed.restHigh, personalRestAvg + 25.0f);
+  float activeHigh = min(fixed.activeHigh, personalActiveAvg + 35.0f);
+  return {restHigh, max(fixed.restLow, low), activeHigh};
+}
+
+// Demo için ayrı mutlak yüksek nabız koruması. 130 bpm tek başına klinik
+// acil durum anlamına gelmez; hareket, süre, belirtiler ve profesyonel
+// değerlendirme önemlidir. Bu eşik gerçek cihazda uzman doğrulaması ister.
+const float ABSOLUTE_HIGH_HR_DEMO = 130.0f;
+
+bool personalDeviationDetected() {
+  if (!personalReady) return false;
+  if (!moving && (hr > personalRestAvg + 25.0f || hr < personalRestAvg - 20.0f)) return true;
+  if (moving && hr > personalActiveAvg + 35.0f) return true;
+  return false;
+}
+
+// ======================= LED (durum rengi) =======================
+void setLed(uint8_t r, uint8_t g, uint8_t b) { neopixelWrite(RGB_BUILTIN, r / 4, g / 4, b / 4); }
+void updateLed() {
+  if (stage >= 2) setLed(255, 0, 0);          // kırmızı
+  else if (stage == 1) setLed(255, 100, 0);   // turuncu
+  else if (anomaly) setLed(255, 180, 0);      // sarı
+  else setLed(0, 255, 0);                     // yeşil
+}
+
+// ======================= KAYIT =======================
+void saveAll() {
+  prefs.putInt("age", age);
+  prefs.putBool("fem", female);
+  prefs.putString("name", userName);
+  prefs.putString("tel", phone);
+  prefs.putInt("day", absDay);
+  prefs.putInt("ans", answeredDay);
+  prefs.putBytes("sc", sc, 120);
+}
+void loadAll() {
+  age = prefs.getInt("age", 75);
+  female = prefs.getBool("fem", false);
+  userName = prefs.getString("name", "Ahmet Bey");
+  phone = prefs.getString("tel", "");
+  absDay = prefs.getInt("day", 0);
+  answeredDay = prefs.getInt("ans", -1);
+  if (prefs.getBytes("sc", sc, 120) != 120) memset(sc, 255, 120);
+  buildPlan(42 + absDay / 30);
+}
+
+// ======================= ALARM AKIŞI =======================
+bool has(const String& s, const char* w) { return s.indexOf(w) >= 0; }
+
+void notifyContact() {
+  stage = 2;
+  Serial.println("1. KADEME: Yakına SMS (SİMÜLASYON)");
+  Serial.printf("  Alıcı: %s\n", phone.length() ? phone.c_str() : "(telefon girilmemiş: 'tel 05xx...')");
+  Serial.printf("  Mesaj: %s uyarısı: %s için anormal nabız algılandı (%d). Lütfen kontrol edin.\n", APP_NAME, userName.c_str(), (int)hr);
+  escActive = true;
+  escDeadline = millis() + 20000;
+}
+
+void startCheck() {
+  stage = 1;
+  mode = ASKING;
+  askDeadline = millis() + 15000;
+  Serial.printf("\nAnormal değer: nabız %d (%s). Kullanıcıya soruluyor.\n", (int)hr, moving ? "hareketli" : "pasif");
+  Serial.println("SES: \"İyi misiniz? Yardıma ihtiyacınız var mı?\"");
+  Serial.println("(15 sn içinde yazarak yanıt verin: örn. 'iyiyim' veya 'yardim et')");
+}
+
+void processAnswer(String a) {
+  a.toLowerCase();
+  Serial.printf("Yanıt: %s\n", a.c_str());
+  bool badHit = has(a, "degil") || has(a, "değil") || has(a, "kotu") || has(a, "kötü") || has(a, "fena") ||
+                has(a, "dustum") || has(a, "düştüm") || has(a, "acil") || has(a, "yardim et") || has(a, "yardım et") ||
+                has(a, "yardim edin") || has(a, "yardım edin");
+  bool goodHit = has(a, "iyiyim") || has(a, "iyi") || has(a, "hayir") || has(a, "hayır") || has(a, "gerekmiyor") || has(a, "yok");
+  mode = MONITOR;
+  if (!badHit && goodHit) {
+    stage = 0;
+    anomSec = 0;
+    ignoreUntil = millis() + 30000;
+    Serial.println("Kullanıcı iyi olduğunu söyledi. 30 sn izleme durduruldu.");
+  } else {
+    Serial.println("Yanıt yardım/iyi olma açısından net değil; güvenlik için yakına bildirim akışı başlatılıyor.");
+    notifyContact();
+  }
+}
+
+void tickMonitor() {
+  Limits lim = currentLimits(age, female);
+  if (learning) {
+    if (moving) { dayActiveSum += hr; dayActiveCount++; }
+    else { dayRestSum += hr; dayRestCount++; }
+  }
+  for (int i = 0; i < 9; i++) hist[i] = hist[i + 1];
+  hist[9] = hr;
+  if (histN < 10) histN++;
+  // loop() bu fonksiyonu yaklaşık saniyede bir çağırır; hist[0] yaklaşık 10 sn önceki değerdir.
+  bool jump = !moving && histN >= 10 && (hr - hist[0]) > 30;
+  bool fixedLimitAlert = moving ? (hr > lim.activeHigh) : (hr > lim.restHigh || hr < lim.restLow);
+  bool personalAlert = personalDeviationDetected();
+  bool absoluteHighAlert = hr >= ABSOLUTE_HIGH_HR_DEMO;
+  // Alarm mantığı: kişisel baz çizgisinden sapma VEYA sabit limit ihlali
+  // VEYA demo mutlak yüksek-nabız koruması. Üç saniye sürerse kullanıcıya sorulur.
+  anomaly = fixedLimitAlert || personalAlert || absoluteHighAlert || jump;
+
+  if (millis() < ignoreUntil) { updateLed(); return; }
+  anomSec = anomaly ? anomSec + 1 : 0;
+  if (stage == 0 && anomSec >= 3) startCheck();
+  if (stage == 3 && !anomaly) { stage = 0; Serial.println("Değerler normale döndü, alarm kapandı."); }
+  updateLed();
+}
+
+// ======================= GÜNLÜK SORULAR =======================
+void printQuestion() {
+  uint8_t id = plan[(absDay % 30) * 4 + qSlot];
+  const Q& q = BANK[id - 1];
+  Serial.printf("\n[%d/4] (%s) %s\n", qSlot + 1, CATS[q.cat], q.text);
+  for (int i = 0; i < 3; i++) Serial.printf("  %d) %s\n", i + 1, OPTS[q.type][i]);
+  Serial.println("Cevap (1-3):");
+}
+
+void startQuiz() {
+  if (answeredDay == absDay) { Serial.println("Bugünün soruları zaten tamamlandı. Yeni gün için 'yenigun' yazın."); return; }
+  mode = QUIZ;
+  qSlot = 0;
+  Serial.printf("\nGün %d/30 • Bugünün 4 sorusu (izleme duraklatıldı)\n", absDay % 30 + 1);
+  printQuestion();
+}
+
+void quizAnswer(const String& s) {
+  int n = s.toInt();
+  if (n < 1 || n > 3) { Serial.println("Lütfen 1, 2 veya 3 yazın."); return; }
+  tmpScore[qSlot] = 3 - n;  // 1 -> 2 puan, 2 -> 1 puan, 3 -> 0 puan
+  qSlot++;
+  if (qSlot < 4) { printQuestion(); return; }
+  int base = (absDay % 30) * 4;
+  for (int k = 0; k < 4; k++) {
+    sc[base + k] = tmpScore[k];
+    uint8_t id = plan[base + k];
+    if (isAttention(id) && tmpScore[k] == 0) {
+      Serial.printf("\nDİKKAT: \"%s\" sorusunda düşük puan. Yakına bilgi verilmesi önerilir (SMS SİMÜLASYON).\n", BANK[id - 1].text);
+    }
+  }
+  answeredDay = absDay;
+  saveAll();
+  mode = MONITOR;
+  Serial.println("\nCevaplar kaydedildi. İzleme devam ediyor.");
+}
+
+// ======================= RAPOR =======================
+void report() {
+  Serial.println("\n=== Bu ayın günlük puanı (0-100) ===");
+  for (int d = 0; d < 30; d++) {
+    int sum = 0, cnt = 0;
+    for (int k = 0; k < 4; k++) { uint8_t v = sc[d * 4 + k]; if (v != 255) { sum += v; cnt++; } }
+    if (!cnt) { Serial.printf("G%02d  -\n", d + 1); continue; }
+    int pct = sum * 100 / (cnt * 2);
+    Serial.printf("G%02d  ", d + 1);
+    for (int i = 0; i < pct / 5; i++) Serial.print('#');
+    Serial.printf(" %d\n", pct);
+  }
+
+  // Çapa soruların ay başı (slot 0-19) ve ay sonu (slot 100-119) karşılaştırması
+  int sumF[8] = {0}, sumL[8] = {0}, n[8] = {0};
+  int totF = 0, totL = 0, totN = 0;
+  for (int a = 0; a < 20; a++) {
+    uint8_t id = ANCHORS[a];
+    int f = -1, l = -1;
+    for (int s = 0; s < 20; s++) if (plan[s] == id && sc[s] != 255) f = sc[s];
+    for (int s = 100; s < 120; s++) if (plan[s] == id && sc[s] != 255) l = sc[s];
+    if (f < 0 || l < 0) continue;
+    int c = BANK[id - 1].cat;
+    sumF[c] += f; sumL[c] += l; n[c]++;
+    totF += f; totL += l; totN++;
+  }
+  Serial.println("\n=== Ay başı / ay sonu karşılaştırma (aynı sorular) ===");
+  if (totN == 0) { Serial.println("Henüz yeterli çapa cevabı yok (ay sonunda hesaplanır)."); return; }
+  for (int c = 0; c < 8; c++) {
+    if (!n[c]) continue;
+    int f = sumF[c] * 100 / (n[c] * 2), l = sumL[c] * 100 / (n[c] * 2);
+    Serial.printf("%s: %d -> %d (%+d)\n", CATS[c], f, l, l - f);
+  }
+  int F = totF * 100 / (totN * 2), L = totL * 100 / (totN * 2);
+  Serial.printf("GENEL: %d -> %d (%+d)\n", F, L, L - F);
+  if (L - F <= -15) Serial.println("Genel puan belirgin düştü. Bir hekime danışılması önerilir.");
+  else if (L - F >= 15) Serial.println("Genel puan arttı.");
+  else Serial.println("Genel puan ay boyunca stabil.");
+  Serial.println("Not: Bu puan tanı değil, değişim takibidir.");
+}
+
+void fakeMonth() {
+  absDay = 29;
+  answeredDay = -1;
+  buildPlan(42);
+  memset(sc, 255, 120);
+  for (int d = 0; d < 29; d++) {
+    float base = d >= 20 ? 1.1f : 1.7f;  // son dönemde düşüş
+    for (int k = 0; k < 4; k++) {
+      int s = (int)roundf(base + random(0, 100) / 100.0f - 0.5f);
+      sc[d * 4 + k] = constrain(s, 0, 2);
+    }
+  }
+  saveAll();
+  Serial.println("29 günlük örnek veri üretildi. Bugünün soruları için 'soru', sonuç için 'rapor' yazın.");
+}
+
+// ======================= KOMUTLAR =======================
+void help() {
+  Serial.println("\n=== KOMUTLAR ===");
+  Serial.println("h <deger>     simüle nabzı ayarla (örn: h 120; gerçek sensör değil)");
+  Serial.println("testalarm     alarm akışını test etmek için pasif modda nabzı 125 yapar");
+  Serial.println("kalibrasyon   5 günlük kişisel baz çizgisi öğrenmesini başlatır");
+  Serial.println("kalgun        öğrenme için bir günü tamamlar (demo; her gün veri örneği toplayın)");
+  Serial.println("kaliptal      öğrenmeyi durdurur; durum için 'durum' yazın");
+  Serial.println("Alarm: kişisel baz çizgisi sapması veya sabit limit/130 bpm demo koruması");
+  Serial.println("pasif / hareketli   hareket durumunu seç");
+  Serial.println("soru          bugünün 4 sorusunu başlat");
+  Serial.println("rapor         grafik + ay başı/ay sonu karşılaştırma");
+  Serial.println("demo          30 günlük örnek veri üret");
+  Serial.println("yenigun       bir sonraki güne geç");
+  Serial.println("yeniay        verileri sil, ayı baştan başlat");
+  Serial.println("yas <n>  |  cins k/e  |  tel <numara>  |  ad <isim>");
+  Serial.println("durum         mevcut değerleri göster");
+  Serial.println("sifirla       alarmı sıfırla");
+}
+
+void status() {
+  Limits lim = currentLimits(age, female);
+  Serial.printf("\nNabız: %d • %s • Aşama: %d • Gün: %d/30\n", (int)hr, moving ? "Hareketli" : "Pasif", stage, absDay % 30 + 1);
+  Serial.printf("Sınırlar: dinlenirken %d-%d, hareketliyken en çok %d\n", (int)lim.restLow, (int)lim.restHigh, (int)lim.activeHigh);
+  Serial.printf("Kişi: %s, yaş %d, %s, tel: %s\n", userName.c_str(), age, female ? "kadın" : "erkek", phone.length() ? phone.c_str() : "(yok)");
+  Serial.printf("Kişisel öğrenme: %s • gün %u/5 • profil: %s\n", learning ? "aktif" : "kapalı", learnDays, personalReady ? "hazır" : "henüz yok");
+  if (personalReady) {
+    Serial.printf("Baz çizgisi ortalamaları: pasif %.1f, hareketli %.1f bpm\n", personalRestAvg, personalActiveAvg);
+    Serial.printf("Kişisel sapma üst sınırları: pasif %.1f, hareketli %.1f bpm\n", personalRestAvg + 25.0f, personalActiveAvg + 35.0f);
+  }
+  Serial.println("Not: 130 bpm demo mutlak koruma eşiğidir; klinik alarm eşiği değildir.");
+}
+
+void handleCommand(String s) {
+  String low = s;
+  low.toLowerCase();
+  if (low.startsWith("h ")) {
+    int newHr = low.substring(2).toInt();
+    if (newHr < 30 || newHr > 220) {
+      Serial.println("Simüle nabız 30-220 arasında olmalı.");
+    } else {
+      hr = newHr;
+      Serial.printf("Simüle nabız = %d (sensör verisi değil)\\n", (int)hr);
+    }
+  }
+  else if (low == "kalibrasyon") resetBaseline();
+  else if (low == "kalgun") finishLearningDay();
+  else if (low == "kaliptal") { learning = false; saveBaseline(); Serial.println("Öğrenme durduruldu."); }
+  else if (low == "testalarm") {
+    moving = false;
+    hr = 125;
+    Serial.println("TEST: Pasif mod ve simüle nabız 125. Alarm birkaç saniye içinde tetiklenebilir.");
+  }
+  else if (low == "pasif") { moving = false; Serial.println("Mod: pasif"); }
+  else if (low == "hareketli") { moving = true; Serial.println("Mod: hareketli"); }
+  else if (low == "soru") startQuiz();
+  else if (low == "rapor") report();
+  else if (low == "demo") fakeMonth();
+  else if (low == "yenigun") {
+    absDay++;
+    if (absDay % 30 == 0) { memset(sc, 255, 120); }
+    buildPlan(42 + absDay / 30);
+    saveAll();
+    Serial.printf("Yeni gün: %d/30\n", absDay % 30 + 1);
+  }
+  else if (low == "yeniay") { absDay = 0; answeredDay = -1; memset(sc, 255, 120); buildPlan(42); saveAll(); Serial.println("Ay sıfırlandı."); }
+  else if (low.startsWith("yas ")) {
+    int newAge = low.substring(4).toInt();
+    if (newAge < 50 || newAge > 120) {
+      Serial.println("Yaş 50-120 arasında girilmeli (demo profili).");
+    } else {
+      age = newAge;
+      saveAll();
+      status();
+    }
+  }
+  else if (low.startsWith("cins ")) { female = low.substring(5).startsWith("k"); saveAll(); status(); }
+  else if (low.startsWith("tel ")) { phone = s.substring(4); phone.trim(); saveAll(); status(); }
+  else if (low.startsWith("ad ")) { userName = s.substring(3); userName.trim(); saveAll(); status(); }
+  else if (low == "durum") status();
+  else if (low == "sifirla") { stage = 0; anomSec = 0; escActive = false; mode = MONITOR; Serial.println("Alarm sıfırlandı."); }
+  else help();
+}
+
+void handleLine(String s) {
+  if (mode == ASKING) processAnswer(s);
+  else if (mode == QUIZ) quizAnswer(s);
+  else handleCommand(s);
+}
+
+// ======================= ARDUINO =======================
+void setup() {
+  Serial.begin(115200);
+  Serial.setTimeout(1000); // Seri Monitör satır okuma bekleme süresini sınırla
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 3000) delay(10);
+  prefs.begin("beruday", false);
+  loadAll();
+  loadBaseline();
+  for (int i = 0; i < 10; i++) hist[i] = hr;
+  Serial.printf("\n%s DEMO (ESP32-S3) hazır.\n", APP_NAME);
+  help();
+  status();
+  updateLed();
+}
+
+void loop() {
+  if (Serial.available()) {
+    String s = Serial.readStringUntil('\n');
+    s.trim();
+    if (s.length()) handleLine(s);
+  }
+  unsigned long now = millis();
+  if (mode != QUIZ && now - lastTick >= 1000) {
+    lastTick = now;
+    tickMonitor();
+  }
+  if (mode == ASKING && now > askDeadline) {
+    Serial.println("Yanıt yok.");
+    mode = MONITOR;
+    notifyContact();
+  }
+  if (escActive && now > escDeadline) {
+    escActive = false;
+    if (anomaly) {
+      stage = 3;
+      Serial.println("2. KADEME: Anormallik sürüyor. Sağlık kuruluşuna bildirim GÖNDERİLMİŞ GİBİ gösterildi (SİMÜLASYON; gerçek gönderim yok).");
+    } else {
+      stage = 0;
+      Serial.println("Durum normale döndü, ikinci kademeye geçilmedi.");
+    }
+    updateLed();
+  }
+  if (mode == MONITOR && now - lastPrint >= 5000) {
+    lastPrint = now;
+    Serial.printf("[izleme] nabız %d • %s • aşama %d\n", (int)hr, moving ? "hareketli" : "pasif", stage);
+  }
+}
